@@ -107,7 +107,7 @@ class PackageStatistics:
         ):
             response.raise_for_status()
 
-            with open(file_name, "r+b") as downloaded_file:
+            with file_name.open("r+b") as downloaded_file:
                 downloaded_file.seek(start)
                 for chunk in response.iter_bytes(chunk_size=8192):
                     downloaded_file.write(chunk)
@@ -185,7 +185,7 @@ class PackageStatistics:
     ) -> None:
         with (
             gzip.open(archive_path, "rb") as compressed_file,
-            open(target_file_path, "wb") as uncompressed_file,
+            target_file_path.open("wb") as uncompressed_file,
             tqdm(
                 desc=f"Decompressing {archive_path}",
                 bar_format=self._progress_spinner_format,

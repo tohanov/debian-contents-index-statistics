@@ -22,7 +22,7 @@ from tqdm import tqdm
 class PackageStatistics:
     _a_element_filter = SoupStrainer("a")
     _contents_index_link_pattern: re.Pattern = re.compile(
-        r"^Contents-(?P<architecture>[^-]+).gz$"
+        r"^Contents-(?P<architecture>[^\.]+).gz$"
     )
     _table_headers_pattern = re.compile(rb"\s*FILE\s+LOCATION")
     _table_row_pattern = re.compile(rb".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")

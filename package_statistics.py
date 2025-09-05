@@ -23,6 +23,7 @@ class PackageStatistics:
     )
     _table_headers_pattern = re.compile(r"\s*FILE\s+LOCATION")
     _table_row_pattern = re.compile(r".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
+    _progress_bar_format = "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
 
     def __init__(self, mirror: str, log_level: Optional[str] = None) -> None:
         self._logger = logging.getLogger("package_statistics")
@@ -94,7 +95,7 @@ class PackageStatistics:
                     iterable=response.iter_content(chunk_size=chunk_size),
                     desc=f"Downloading {file_name}",
                     total=math.ceil(file_size / chunk_size),
-                    bar_format="{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}",
+                    bar_format=self._progress_bar_format,
                     leave=False,
                 )
             else:
@@ -130,7 +131,7 @@ class PackageStatistics:
             tqdm(
                 desc=f"Parsing {contents_index_path}",
                 total=file_size,
-                bar_format="{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}",
+                bar_format=self._progress_bar_format,
                 leave=False,
             ) as progress_bar,
         ):

@@ -94,9 +94,7 @@ class PackageStatistics:
                     iterable=response.iter_content(chunk_size=chunk_size),
                     desc=f"Downloading {file_name}",
                     total=math.ceil(file_size / chunk_size),
-                    bar_format=(
-                        "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
-                    ),
+                    bar_format="{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}",
                     leave=False,
                 )
             else:
@@ -125,10 +123,22 @@ class PackageStatistics:
                 uncompressed_file.write(chunk)
 
     def _parse_contents_index(self, contents_index_path: Path) -> Counter:
-        with open(contents_index_path) as contents_index_file:
+        file_size = contents_index_path.stat().st_size
+
+        with (
+            open(contents_index_path) as contents_index_file,
+            tqdm(
+                desc=f"Parsing {contents_index_path}",
+                total=file_size,
+                bar_format="{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}",
+                leave=False,
+            ) as progress_bar,
+        ):
             package_associated_files_count = Counter()
 
             for line in contents_index_file:
+                progress_bar.update(len(line.encode("utf-8")))
+
                 if self._table_headers_pattern.match(line) is not None:
                     self._logger.debug(
                         "Found the table headers."
@@ -143,6 +153,8 @@ class PackageStatistics:
                 return package_associated_files_count
 
             for line in contents_index_file:
+                progress_bar.update(len(line.encode("utf-8")))
+
                 if (matched := self._table_row_pattern.match(line)) is not None:
                     packages = matched["packages"].split(",")
                     package_associated_files_count.update(packages)

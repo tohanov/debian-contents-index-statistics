@@ -4,8 +4,11 @@ import gzip
 import logging
 import math
 import re
-from argparse import ArgumentParser
+from argparse import ArgumentParser, Namespace
 from collections import Counter
+from functools import reduce
+from pathlib import Path
+from typing import Optional
 
 import requests
 from bs4 import BeautifulSoup
@@ -14,140 +17,162 @@ from tqdm import tqdm
 
 
 class PackageStatistics:
-    def package_statistics(self, architecture: str, mirror: str, log_level: str):
-        self.logger = logging.getLogger("package_statistics")
+    _a_element_filter = SoupStrainer("a")
+    _contents_index_link_pattern: re.Pattern = re.compile(
+        r"^Contents-(?P<architecture>[^-]+).gz$"
+    )
+    _table_headers_pattern = re.compile(r"\s*FILE\s+LOCATION")
+    _table_row_pattern = re.compile(r".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
 
+    def __init__(self, mirror: str, log_level: Optional[str] = None) -> None:
+        self._logger = logging.getLogger("package_statistics")
         if log_level is not None:
-            self.logger.setLevel(log_level)
-            self.logger.addHandler(logging.StreamHandler())
+            self._logger.setLevel(log_level)
+            self._logger.addHandler(logging.StreamHandler())
         else:
-            self.logger.disabled = True
+            self._logger.disabled = True
 
-        architectures = self.get_architecture_options(mirror)
+        self.mirror_link = mirror
 
-        self.logger.debug(f"{architectures = }")
+    def get_top_packages(self, architecture: str, N: int = 10) -> list[tuple[str, int]]:
+        available_architectures = self._get_architecture_options()
 
-        if architecture not in architectures:
+        if architecture not in available_architectures:
             raise ValueError(
                 f"Requested architecture '{architecture}'"
-                f" isn't in the available options: {architectures}"
+                f" isn't in the available options: {available_architectures}"
             )
 
-        self.download_contents_file(mirror, architecture)
-        self.decompress_contents_file(architecture)
+        contents_index_name = Path(f"Contents-{architecture}")
+        archived_contents_index_name = contents_index_name.with_suffix(".gz")
 
-        statistics = self.parse_contents_file(architecture)
+        self._download_mirror_file(archived_contents_index_name)
+        self._decompress_gzip_archive(
+            archived_contents_index_name, contents_index_name
+        )  # TODO maybe can read from compressed form, without creating a new file
 
-        self.display_statistics(statistics)
+        package_files_histogram = self._parse_contents_index(contents_index_name)
 
-    def get_architecture_options(self, mirror: str):
-        response = requests.get(mirror)
+        return package_files_histogram.most_common(N)
+
+    def _get_architecture_options(self) -> tuple:
+        response = requests.get(self.mirror_link)
 
         response.raise_for_status()
 
-        element_filter = SoupStrainer("a")
         html_parser = BeautifulSoup(
-            response.text, "html.parser", parse_only=element_filter
+            response.text, "html.parser", parse_only=self._a_element_filter
+        )
+        contents_index_links = html_parser.find_all(
+            "a", string=self._contents_index_link_pattern
         )
 
-        compiled_pattern: re.Pattern = re.compile(
-            r"^Contents-(?P<architecture>[^-]+).gz$"
-        )
-        contents_index_links = html_parser.find_all("a", string=compiled_pattern)
-
-        return tuple(
-            compiled_pattern.match(link.string)[
-                "architecture"
-            ]  # might not need to extract the arch if can just compare to a constructed expected file name
+        architectures = tuple(
+            self._contents_index_link_pattern.match(link.string)["architecture"]
             for link in contents_index_links
         )
 
-    def download_contents_file(self, mirror: str, architecture: str):
-        file_name = f"Contents-{architecture}.gz"
-        full_link = f"{mirror}/{file_name}"
+        self._logger.debug(f"{architectures = }")
+
+        return architectures
+
+    def _download_mirror_file(self, file_name: Path) -> None:
+        full_link = f"{self.mirror_link}/{file_name}"
 
         with requests.get(full_link, stream=True) as response:
             response.raise_for_status()
 
             file_size = response.headers.get("Content-Length")
-            # file_size = None
             chunk_size = 8192
 
             if file_size is not None:
                 file_size = int(file_size)
 
-                self.logger.debug(f"{file_size = }")
+                self._logger.debug(f"{file_size = }")
 
-                iterator = tqdm(
+                chunk_iterator = tqdm(
                     iterable=response.iter_content(chunk_size=chunk_size),
                     desc=f"Downloading {file_name}",
                     total=math.ceil(file_size / chunk_size),
                     bar_format=(
                         "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
                     ),
+                    leave=False,
                 )
             else:
-                iterator = tqdm(
+                chunk_iterator = tqdm(
                     iterable=response.iter_content(chunk_size=chunk_size),
                     desc=f"Downloading {file_name}",
                     bar_format="{l_bar} ... | Elapsed: {elapsed}",
+                    leave=False,
                 )
 
             with open(file_name, "wb") as f:
-                for chunk in iterator:
+                for chunk in chunk_iterator:
                     if chunk:
                         f.write(chunk)
 
-    def decompress_contents_file(self, architecture):
-        with gzip.open(f"Contents-{architecture}.gz", "rb") as f_in:
-            with open(f"Contents-{architecture}", "wb") as f_out:
-                f_out.write(f_in.read())
+    def _decompress_gzip_archive(
+        self, archive_path: Path, target_file_path: Path
+    ) -> None:
+        with (
+            gzip.open(archive_path, "rb") as compressed_file,
+            open(target_file_path, "wb") as uncompressed_file,
+        ):
+            chunk_size = 1024 * 1024  # 1MiB
 
-    def parse_contents_file(self, architecture):
-        with open(f"Contents-{architecture}") as contents_index_file:
+            while chunk := compressed_file.read(chunk_size):
+                uncompressed_file.write(chunk)
+
+    def _parse_contents_index(self, contents_index_path: Path) -> Counter:
+        with open(contents_index_path) as contents_index_file:
             package_associated_files_count = Counter()
-            headers_compiled_pattern = re.compile(r"\s*FILE\s+LOCATION")
-            row_compiled_pattern = re.compile(
-                r".+\s+(?P<packages>[^,\s]+(?:,.[^,\s]+)*)"
-            )
 
             for line in contents_index_file:
-                if headers_compiled_pattern.match(line) is not None:
-                    self.logger.debug(
-                        f"Hit the header. Before dropping the counter: {package_associated_files_count}"
+                if self._table_headers_pattern.match(line) is not None:
+                    self._logger.debug(
+                        "Found the table headers."
+                        f" Counter contents prior to reset: {package_associated_files_count}"
                     )
                     package_associated_files_count = Counter()
-                    self.logger.debug(
-                        f"After dropping the counter: {package_associated_files_count}"
-                    )
                     break
-                if (matched := row_compiled_pattern.match(line)) is not None:
+                if (matched := self._table_row_pattern.match(line)) is not None:
                     packages = matched["packages"].split(",")
                     package_associated_files_count.update(packages)
             else:
                 return package_associated_files_count
 
             for line in contents_index_file:
-                if (matched := row_compiled_pattern.match(line)) is not None:
+                if (matched := self._table_row_pattern.match(line)) is not None:
                     packages = matched["packages"].split(",")
                     package_associated_files_count.update(packages)
 
             return package_associated_files_count
 
-    def display_statistics(self, statistics):
-        top_10 = statistics.most_common(10)
 
-        self.logger.debug(f"{top_10 = }")
+def display_statistics(top_n_packages: list[tuple[str, int]]):
+    tab_size_in_spaces = 4
 
-        first_column_width = 4 + max(len(package_name) for package_name, _ in top_10)
+    first_column_width, second_column_width = reduce(
+        lambda acc, pair: (
+            max(len(pair[0]), acc[0]),
+            max(math.log10(pair[1]), acc[1]),
+        ),
+        top_n_packages,
+        (0, 0),
+    )
 
-        for index, (package, associated_files_count) in enumerate(top_10, start=1):
-            print(
-                f"{index:>2}. {package:<{first_column_width}}{associated_files_count:,}"
-            )
+    first_column_width += tab_size_in_spaces
+    second_column_width = math.ceil(second_column_width)
+    second_column_width += (second_column_width - 1) // 3  # account for commas
+
+    for index, (package, files_count) in enumerate(top_n_packages, start=1):
+        print(
+            f"{index:>2}. {package:<{first_column_width}}{files_count:>{second_column_width},} files"
+        )
 
 
-def parse_arguments():
+def parse_command_line() -> Namespace:
     parser = ArgumentParser(
         description="A tool to get statistics of the top 10 packages that have the most files "
         "associated with them.",
@@ -175,7 +200,9 @@ def parse_arguments():
 
 
 if __name__ == "__main__":
-    arguments = parse_arguments()
+    arguments = parse_command_line()
 
-    statistics = PackageStatistics()
-    statistics.package_statistics(**vars(arguments))
+    statistics_tool = PackageStatistics(arguments.mirror, arguments.log_level)
+    top_10_packages = statistics_tool.get_top_packages(arguments.architecture, 10)
+
+    display_statistics(top_10_packages)

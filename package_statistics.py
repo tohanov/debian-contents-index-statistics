@@ -171,9 +171,9 @@ class PackageStatistics:
 
 
 def display_statistics(top_n_packages: list[tuple[str, int]]):
-    tab_size_in_spaces = 4
+    index_column_width = math.ceil(math.log10(len(top_n_packages)))
 
-    first_column_width, second_column_width = reduce(
+    packages_column_width, file_count_column_width = reduce(
         lambda acc, pair: (
             max(len(pair[0]), acc[0]),
             max(math.log10(pair[1]), acc[1]),
@@ -182,13 +182,14 @@ def display_statistics(top_n_packages: list[tuple[str, int]]):
         (0, 0),
     )
 
-    first_column_width += tab_size_in_spaces
-    second_column_width = math.ceil(second_column_width)
-    second_column_width += (second_column_width - 1) // 3  # account for commas
+    tab_size_in_spaces = 4
+    packages_column_width += tab_size_in_spaces
+    file_count_column_width = math.ceil(file_count_column_width)
+    file_count_column_width += (file_count_column_width - 1) // 3  # account for commas
 
     for index, (package, files_count) in enumerate(top_n_packages, start=1):
         print(
-            f"{index:>2}. {package:<{first_column_width}}{files_count:>{second_column_width},} files"
+            f"{index:>{index_column_width}}. {package:<{packages_column_width}}{files_count:>{file_count_column_width},} files"
         )
 
 

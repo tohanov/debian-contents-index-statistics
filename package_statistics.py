@@ -6,10 +6,13 @@ import math
 import re
 from argparse import ArgumentParser, Namespace
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from functools import reduce
+from multiprocessing import Queue, cpu_count
 from pathlib import Path
 from typing import Optional
 
+import httpx
 import requests
 from bs4 import BeautifulSoup
 from bs4.filter import SoupStrainer
@@ -21,12 +24,15 @@ class PackageStatistics:
     _contents_index_link_pattern: re.Pattern = re.compile(
         r"^Contents-(?P<architecture>[^-]+).gz$"
     )
-    _table_headers_pattern = re.compile(r"\s*FILE\s+LOCATION")
-    _table_row_pattern = re.compile(r".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
+    _table_headers_pattern = re.compile(rb"\s*FILE\s+LOCATION")
+    _table_row_pattern = re.compile(rb".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
     _progress_bar_format = "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
     _progress_spinner_format = "{l_bar} ... | Elapsed: {elapsed}"
+    _workers_count = min(32, 2 * (cpu_count() * 2 if cpu_count() is not None else 1))
 
-    def __init__(self, mirror: str, log_level: Optional[str] = None) -> None:
+    def __init__(
+        self, mirror: str, log_level: Optional[str] = None, disable_progress_bar=True
+    ) -> None:
         self._logger = logging.getLogger("package_statistics")
         if log_level is not None:
             self._logger.setLevel(log_level)
@@ -34,9 +40,12 @@ class PackageStatistics:
         else:
             self._logger.disabled = True
 
+        self._disable_progress_bar = disable_progress_bar
         self.mirror_link = mirror
 
-    def get_top_packages(self, architecture: str, N: int = 10) -> list[tuple[str, int]]:
+    def get_top_packages(
+        self, architecture: str, N: int = 10
+    ) -> list[tuple[bytes, int]]:
         available_architectures = self._get_architecture_options()
 
         if architecture not in available_architectures:
@@ -48,16 +57,20 @@ class PackageStatistics:
         contents_index_name = Path(f"Contents-{architecture}")
         archived_contents_index_name = contents_index_name.with_suffix(".gz")
 
-        self._download_mirror_file(archived_contents_index_name)
-        self._decompress_gzip_archive(
-            archived_contents_index_name, contents_index_name
-        )  # TODO maybe can read from compressed form, without creating a new file
+        self._download_mirror_file(
+            archived_contents_index_name,
+            threads_count=self._workers_count,
+        )
 
-        package_files_histogram = self._parse_contents_index(contents_index_name)
+        self._decompress_gzip_archive(archived_contents_index_name, contents_index_name)
+
+        package_files_histogram = self._parse_contents_index(
+            contents_index_name, processes_count=self._workers_count
+        )
 
         return package_files_histogram.most_common(N)
 
-    def _get_architecture_options(self) -> tuple:
+    def _get_architecture_options(self) -> tuple[str]:
         response = requests.get(self.mirror_link)
 
         response.raise_for_status()
@@ -70,7 +83,7 @@ class PackageStatistics:
         )
 
         architectures = tuple(
-            self._contents_index_link_pattern.match(link.string)["architecture"]
+            self._contents_index_link_pattern.match(link.string)["architecture"]  # type: ignore
             for link in contents_index_links
         )
 
@@ -78,39 +91,94 @@ class PackageStatistics:
 
         return architectures
 
-    def _download_mirror_file(self, file_name: Path) -> None:
-        full_link = f"{self.mirror_link}/{file_name}"
+    def _download_part(
+        self,
+        url: str,
+        start: int,
+        end: Optional[int],
+        file_name: Path,
+        progress_bar: tqdm,
+    ) -> None:
+        headers = {"Range": f"bytes={start}-{end or ''}"}
 
-        with requests.get(full_link, stream=True) as response:
+        with (
+            httpx.Client(timeout=None) as client,
+            client.stream("GET", url, headers=headers) as response,
+        ):
             response.raise_for_status()
 
-            file_size = response.headers.get("Content-Length")
-            chunk_size = 8192
+            with open(file_name, "r+b") as downloaded_file:
+                downloaded_file.seek(start)
+                for chunk in response.iter_bytes(chunk_size=8192):
+                    downloaded_file.write(chunk)
+                    progress_bar.update(len(chunk))
 
-            if file_size is not None:
-                file_size = int(file_size)
+                self._logger.debug(f"{end, downloaded_file.tell() = }")
 
-                self._logger.debug(f"{file_size = }")
+    def _multithreaded_download(
+        self,
+        full_url: str,
+        file_name: Path,
+        file_size: int,
+        threads_count: int,
+        progress_bar: tqdm,
+    ) -> None:
+        part_size = math.ceil(file_size / threads_count)
+        parts_metadata = tuple(
+            (
+                part_index * part_size,
+                min((part_index + 1) * part_size - 1, file_size - 1),
+            )
+            for part_index in range(threads_count)
+        )
 
-                chunk_iterator = tqdm(
-                    iterable=response.iter_content(chunk_size=chunk_size),
-                    desc=f"Downloading {file_name}",
-                    total=math.ceil(file_size / chunk_size),
-                    bar_format=self._progress_bar_format,
-                    leave=False,
+        self._logger.debug(f"{parts_metadata = }")
+
+        with file_name.open("wb") as downloaded_file:
+            downloaded_file.truncate(file_size)  # preallocate
+
+        with ThreadPoolExecutor(max_workers=threads_count) as executor:
+            wait(
+                executor.submit(
+                    self._download_part, full_url, start, end, file_name, progress_bar
                 )
-            else:
-                chunk_iterator = tqdm(
-                    iterable=response.iter_content(chunk_size=chunk_size),
-                    desc=f"Downloading {file_name}",
-                    bar_format=self._progress_spinner_format,
-                    leave=False,
-                )
+                for start, end in parts_metadata
+            )
 
-            with open(file_name, "wb") as f:
-                for chunk in chunk_iterator:
-                    if chunk:
-                        f.write(chunk)
+    def _download_mirror_file(self, file_name: Path, threads_count: int = 4) -> None:
+        full_url = f"{self.mirror_link}/{file_name}"
+
+        with httpx.Client(timeout=None) as client:
+            head_response = client.head(full_url)
+            head_response.raise_for_status()
+
+            file_size = head_response.headers.get("Content-Length")
+
+        if file_size is not None:
+            file_size = int(file_size)
+
+            self._logger.debug(f"{file_size = }")
+
+            progress_bar = tqdm(
+                desc=f"Downloading {file_name}",
+                total=file_size,
+                bar_format=self._progress_bar_format,
+                leave=False,
+                disable=self._disable_progress_bar,
+            )
+
+            self._multithreaded_download(
+                full_url, file_name, file_size, threads_count, progress_bar
+            )
+        else:
+            progress_bar = tqdm(
+                desc=f"Downloading {file_name}",
+                bar_format=self._progress_spinner_format,
+                leave=False,
+                disable=self._disable_progress_bar,
+            )
+
+            self._download_part(full_url, 0, None, file_name, progress_bar)
 
     def _decompress_gzip_archive(
         self, archive_path: Path, target_file_path: Path
@@ -122,6 +190,7 @@ class PackageStatistics:
                 desc=f"Decompressing {archive_path}",
                 bar_format=self._progress_spinner_format,
                 leave=False,
+                disable=self._disable_progress_bar,
             ) as progress_spinner,
         ):
             chunk_size = 1024 * 1024  # 1MiB
@@ -130,47 +199,117 @@ class PackageStatistics:
                 progress_spinner.update()
                 uncompressed_file.write(chunk)
 
-    def _parse_contents_index(self, contents_index_path: Path) -> Counter:
+    def _worker_queue_initializer(self, _progress_bar_queue: Queue) -> None:
+        global progress_bar_queue
+        progress_bar_queue = _progress_bar_queue  # TODO check if better to use classmethod or static method
+
+    def _parse_lines(
+        self, start: int, end: int, contents_index_path: Path
+    ) -> tuple[Counter, bool]:
+        files_count_per_package = Counter()
+        report_after_read = (end - start) // 10
+        found_table_headers = False
+
+        with contents_index_path.open("rb") as contents_index_file:
+            contents_index_file.seek(start)
+            current_offset = start
+            parsed_bytes = 0
+
+            while current_offset < end:
+                line = contents_index_file.readline()
+                parsed_bytes += len(line)
+                current_offset += len(line)
+                if parsed_bytes >= report_after_read:
+                    progress_bar_queue.put(parsed_bytes)
+                    parsed_bytes = 0
+
+                if self._table_headers_pattern.match(line):
+                    found_table_headers = True
+                    self._logger.debug(
+                        "Found the table headers."
+                        f" Counter contents prior to reset: {files_count_per_package}"
+                    )
+                    files_count_per_package.clear()
+                    break
+                else:
+                    if (matched := self._table_row_pattern.match(line)) is not None:
+                        packages = matched["packages"].split(b",")
+                        files_count_per_package.update(packages)
+
+            while current_offset < end:
+                line = contents_index_file.readline()
+                parsed_bytes += len(line)
+                current_offset += len(line)
+                if parsed_bytes >= report_after_read:
+                    progress_bar_queue.put(parsed_bytes)
+                    parsed_bytes = 0
+
+                if (matched := self._table_row_pattern.match(line)) is not None:
+                    packages = matched["packages"].split(b",")
+                    files_count_per_package.update(packages)
+
+            progress_bar_queue.put(parsed_bytes)
+
+        return files_count_per_package, found_table_headers
+
+    def _parse_contents_index(
+        self, contents_index_path: Path, processes_count=4
+    ) -> Counter:
         file_size = contents_index_path.stat().st_size
+        progress_bar_queue = Queue()
 
         with (
-            open(contents_index_path) as contents_index_file,
+            contents_index_path.open("rb") as contents_index_file,
             tqdm(
                 desc=f"Parsing {contents_index_path}",
                 total=file_size,
                 bar_format=self._progress_bar_format,
                 leave=False,
+                disable=self._disable_progress_bar,
             ) as progress_bar,
+            ProcessPoolExecutor(
+                max_workers=processes_count,
+                initializer=self._worker_queue_initializer,
+                initargs=(progress_bar_queue,),
+            ) as executor,
         ):
-            package_associated_files_count = Counter()
+            part_size = math.ceil(file_size / processes_count)
+            part_offset_ranges = list()
 
-            for line in contents_index_file:
-                progress_bar.update(len(line.encode("utf-8")))
+            start = 0
+            while start < file_size:
+                end = min(start + part_size - 1, file_size - 1)
+                contents_index_file.seek(end)
+                end += len(contents_index_file.readline())
+                part_offset_ranges.append((start, end))  # represents range [start, end)
+                start = end
 
-                if self._table_headers_pattern.match(line) is not None:
-                    self._logger.debug(
-                        "Found the table headers."
-                        f" Counter contents prior to reset: {package_associated_files_count}"
-                    )
-                    package_associated_files_count = Counter()
-                    break
-                if (matched := self._table_row_pattern.match(line)) is not None:
-                    packages = matched["packages"].split(",")
-                    package_associated_files_count.update(packages)
-            else:
-                return package_associated_files_count
+            self._logger.debug(f"{part_offset_ranges = }")
 
-            for line in contents_index_file:
-                progress_bar.update(len(line.encode("utf-8")))
+            contents_index_file.seek(0)
 
-                if (matched := self._table_row_pattern.match(line)) is not None:
-                    packages = matched["packages"].split(",")
-                    package_associated_files_count.update(packages)
+            futures = tuple(
+                executor.submit(self._parse_lines, start, end, contents_index_path)
+                for start, end in part_offset_ranges
+            )
 
-            return package_associated_files_count
+            parsed_bytes = 0
+            while parsed_bytes < file_size:
+                temp = progress_bar_queue.get()
+                parsed_bytes += temp
+                progress_bar.update(temp)
+
+            files_count_per_package = Counter()
+            for future in futures:
+                part_files_counter, found_table_headers = future.result()
+                if found_table_headers:
+                    files_count_per_package.clear()
+                files_count_per_package.update(part_files_counter)
+
+            return files_count_per_package
 
 
-def display_statistics(top_n_packages: list[tuple[str, int]]):
+def display_statistics(top_n_packages: list[tuple[bytes, int]]):
     index_column_width = math.ceil(math.log10(len(top_n_packages)))
 
     packages_column_width, file_count_column_width = reduce(
@@ -189,7 +328,9 @@ def display_statistics(top_n_packages: list[tuple[str, int]]):
 
     for index, (package, files_count) in enumerate(top_n_packages, start=1):
         print(
-            f"{index:>{index_column_width}}. {package:<{packages_column_width}}{files_count:>{file_count_column_width},} files"
+            f"{index:>{index_column_width}}."
+            f" {package.decode():<{packages_column_width}}"
+            f"{files_count:>{file_count_column_width},} files"
         )
 
 
@@ -223,7 +364,9 @@ def parse_command_line() -> Namespace:
 if __name__ == "__main__":
     arguments = parse_command_line()
 
-    statistics_tool = PackageStatistics(arguments.mirror, arguments.log_level)
+    statistics_tool = PackageStatistics(
+        arguments.mirror, arguments.log_level, disable_progress_bar=False
+    )
     top_10_packages = statistics_tool.get_top_packages(arguments.architecture, 10)
 
     display_statistics(top_10_packages)

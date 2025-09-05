@@ -1,3 +1,4 @@
+import multiprocessing
 import tempfile
 from textwrap import dedent
 from unittest.mock import Mock, patch
@@ -29,6 +30,8 @@ def test_get_architecture_options(mock_get):
 
 
 def test_parse_contents_index():
+    multiprocessing.set_start_method("spawn", force=True)
+
     with tempfile.NamedTemporaryFile("w+", delete=True) as temp_file:
         temp_file.write(
             dedent(
@@ -44,17 +47,17 @@ def test_parse_contents_index():
 
         histogram = PackageStatistics("")._parse_contents_index(Path(temp_file.name))
 
-        assert histogram == {"b": 2, "c": 1, "a": 1}
+        assert histogram == {b"b": 2, b"c": 1, b"a": 1}
 
 
 def test_display_statistics(capsys):
     # test index column width
-    display_statistics([("a", 2), *(("bb", 1) for _ in range(100))])
+    display_statistics([(b"a", 2), *((b"bb", 1) for _ in range(100))])
     output = capsys.readouterr().out
     assert "  1. a     2 files" == output.partition("\n")[0]
 
     # test packages column width
-    display_statistics([("a", 2), ("bb", 1)])
+    display_statistics([(b"a", 2), (b"bb", 1)])
     output = capsys.readouterr().out
     assert (
         dedent(
@@ -67,7 +70,7 @@ def test_display_statistics(capsys):
     )
 
     # test file count column width
-    display_statistics([("a", 1234), ("b", 1)])
+    display_statistics([(b"a", 1234), (b"b", 1)])
     output = capsys.readouterr().out
     assert (
         dedent(

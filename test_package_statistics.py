@@ -24,7 +24,7 @@ def test_get_architecture_options(mock_get):
     mock_get.return_value = mock_response
 
     url = "http://example.com"
-    architectures = PackageStatistics(mirror=url)._get_architecture_options()
+    architectures = PackageStatistics(mirror=url).get_architecture_options()
     assert architectures == ("all", "amd64", "i386", "source")
     mock_get.assert_called_once_with(url)
 

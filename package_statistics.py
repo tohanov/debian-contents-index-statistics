@@ -4,7 +4,7 @@ import gzip
 import logging
 import math
 import re
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentError, ArgumentParser, Namespace
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from functools import reduce
@@ -46,7 +46,7 @@ class PackageStatistics:
     def get_top_packages(
         self, architecture: str, N: int = 10
     ) -> list[tuple[bytes, int]]:
-        available_architectures = self._get_architecture_options()
+        available_architectures = self.get_architecture_options()
 
         if architecture not in available_architectures:
             raise ValueError(
@@ -70,7 +70,7 @@ class PackageStatistics:
 
         return package_files_histogram.most_common(N)
 
-    def _get_architecture_options(self) -> tuple[str]:
+    def get_architecture_options(self) -> tuple[str]:
         response = requests.get(self.mirror_link)
 
         response.raise_for_status()
@@ -342,6 +342,7 @@ def parse_command_line() -> Namespace:
 
     parser.add_argument(
         "architecture",
+        nargs="?",
         help="The architecture for which to analyze the Contents index file.",
     )
     parser.add_argument(
@@ -351,6 +352,12 @@ def parse_command_line() -> Namespace:
         help="The mirror url from which to retreive the data.",
     )
     parser.add_argument(
+        "-o",
+        "--options",
+        action="store_true",
+        help="List the available architecture options and quit.",
+    )
+    parser.add_argument(
         "-l",
         "--log-level",
         type=str.upper,
@@ -358,7 +365,17 @@ def parse_command_line() -> Namespace:
         help="The logging level.",
     )
 
-    return parser.parse_args()
+    arguments = parser.parse_args()
+
+    if (arguments.architecture is None and arguments.options == False) or (
+        arguments.architecture is not None and arguments.options == True
+    ):
+        raise ArgumentError(
+            None,
+            "Need to provide one of: the architecture argument or use the -o/--options switch.",
+        )
+
+    return arguments
 
 
 if __name__ == "__main__":
@@ -367,6 +384,13 @@ if __name__ == "__main__":
     statistics_tool = PackageStatistics(
         arguments.mirror, arguments.log_level, disable_progress_bar=False
     )
-    top_10_packages = statistics_tool.get_top_packages(arguments.architecture, 10)
 
-    display_statistics(top_10_packages)
+    if arguments.options:
+        architecture_options = statistics_tool.get_architecture_options()
+
+        print(f"Architectures available from mirror {arguments.mirror}:")
+        print(", ".join(architecture_options))
+    else:
+        top_10_packages = statistics_tool.get_top_packages(arguments.architecture, 10)
+
+        display_statistics(top_10_packages)

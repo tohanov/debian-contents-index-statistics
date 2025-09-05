@@ -24,6 +24,7 @@ class PackageStatistics:
     _table_headers_pattern = re.compile(r"\s*FILE\s+LOCATION")
     _table_row_pattern = re.compile(r".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
     _progress_bar_format = "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
+    _progress_spinner_format = "{l_bar} ... | Elapsed: {elapsed}"
 
     def __init__(self, mirror: str, log_level: Optional[str] = None) -> None:
         self._logger = logging.getLogger("package_statistics")
@@ -102,7 +103,7 @@ class PackageStatistics:
                 chunk_iterator = tqdm(
                     iterable=response.iter_content(chunk_size=chunk_size),
                     desc=f"Downloading {file_name}",
-                    bar_format="{l_bar} ... | Elapsed: {elapsed}",
+                    bar_format=self._progress_spinner_format,
                     leave=False,
                 )
 
@@ -117,10 +118,16 @@ class PackageStatistics:
         with (
             gzip.open(archive_path, "rb") as compressed_file,
             open(target_file_path, "wb") as uncompressed_file,
+            tqdm(
+                desc=f"Decompressing {archive_path}",
+                bar_format=self._progress_spinner_format,
+                leave=False,
+            ) as progress_spinner,
         ):
             chunk_size = 1024 * 1024  # 1MiB
 
             while chunk := compressed_file.read(chunk_size):
+                progress_spinner.update()
                 uncompressed_file.write(chunk)
 
     def _parse_contents_index(self, contents_index_path: Path) -> Counter:

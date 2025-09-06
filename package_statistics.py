@@ -45,12 +45,7 @@ class PackageStatistics:
         if log_level is not None:
             self._logger.setLevel(log_level)
             handler = logging.StreamHandler()
-            handler.setFormatter(
-                logging.Formatter(
-                    self._log_format,
-                    datefmt="%Y-%m-%d %H:%M:%S",
-                )
-            )
+            handler.setFormatter(logging.Formatter(self._log_format))
             self._logger.addHandler(handler)
 
         else:
@@ -76,9 +71,8 @@ class PackageStatistics:
 
                 cached_resutls = json.load(cached_results_file)
                 if (
-                    datetime.fromisoformat(cached_resutls["timestamp"])
-                    + self._cache_TTL
-                    > datetime.now()
+                    datetime.now() - datetime.fromisoformat(cached_resutls["timestamp"])
+                    < self._cache_TTL
                 ):
                     return cached_resutls["results"]
 
@@ -110,9 +104,12 @@ class PackageStatistics:
             json.dump(cached_results, cached_results_file)
 
     def get_top_packages(
-        self, architecture: str, N: int = 10
+        self, architecture: str, N: int = 10, ignore_cache: bool = False
     ) -> tuple[tuple[str, int], ...]:
-        if (cached_results := self.read_cached_results(architecture)) is not None:
+        if (
+            not ignore_cache
+            and (cached_results := self.read_cached_results(architecture)) is not None
+        ):
             return cached_results
 
         available_architectures = self.get_architecture_options()
@@ -126,18 +123,18 @@ class PackageStatistics:
         contents_index_name = Path(f"Contents-{architecture}")
         archived_contents_index_name = contents_index_name.with_suffix(".gz")
 
-        self._download_mirror_file(
+        self.download_mirror_file(
             archived_contents_index_name,
             threads_count=self._workers_count,
         )
 
         self._decompress_gzip_archive(archived_contents_index_name, contents_index_name)
 
-        package_files_histogram = self._parse_contents_index(
+        package_files_histogram = self.parse_contents_index(
             contents_index_name, processes_count=self._workers_count
         )
 
-        results = package_files_histogram.most_common(N)
+        results = package_files_histogram.most_common(packages_count)
 
         results = tuple(
             (package_name.decode(), files_counter)
@@ -212,9 +209,11 @@ class PackageStatistics:
 
         self._logger.debug(f"{parts_metadata = }")
 
+        # preallocate file size on disk to avoid issues
         with file_name.open("wb") as downloaded_file:
-            downloaded_file.truncate(file_size)  # preallocate
+            downloaded_file.truncate(file_size)
 
+        # concurrently download different parts of the file, and concurrently write them to disk
         with ThreadPoolExecutor(max_workers=threads_count) as executor:
             wait(
                 executor.submit(
@@ -223,7 +222,7 @@ class PackageStatistics:
                 for start, end in parts_metadata
             )
 
-    def _download_mirror_file(self, file_name: Path, threads_count: int = 4) -> None:
+    def download_mirror_file(self, file_name: Path, threads_count: int = 4) -> None:
         full_url = f"{self.mirror_link}/{file_name}"
 
         with httpx.Client(timeout=None) as client:
@@ -271,9 +270,9 @@ class PackageStatistics:
                 disable=self._disable_progress_bar,
             ) as progress_spinner,
         ):
-            chunk_size = 1024 * 1024  # 1MiB
+            chunk_size_bytes = 1024 * 1024  # 1MiB
 
-            while chunk := compressed_file.read(chunk_size):
+            while chunk := compressed_file.read(chunk_size_bytes):
                 progress_spinner.update()
                 uncompressed_file.write(chunk)
 
@@ -330,7 +329,7 @@ class PackageStatistics:
 
         return files_count_per_package, found_table_headers
 
-    def _parse_contents_index(
+    def parse_contents_index(
         self, contents_index_path: Path, processes_count=4
     ) -> Counter[bytes]:
         file_size = contents_index_path.stat().st_size
@@ -371,11 +370,12 @@ class PackageStatistics:
                 for start, end in part_offset_ranges
             )
 
-            parsed_bytes = 0
-            while parsed_bytes < file_size:
-                temp = progress_bar_queue.get()
-                parsed_bytes += temp
-                progress_bar.update(temp)
+            total_parsed_bytes = 0
+            while total_parsed_bytes < file_size:
+                parsed_bytes: int = progress_bar_queue.get()
+                total_parsed_bytes += parsed_bytes
+                progress_bar.update(parsed_bytes)
+            del progress_bar_queue
 
             files_count_per_package = Counter()
             for future in futures:
@@ -402,7 +402,9 @@ def display_statistics(top_n_packages: tuple[tuple[str, int], ...]):
     tab_size_in_spaces = 4
     packages_column_width += tab_size_in_spaces
     file_count_column_width = math.ceil(file_count_column_width)
-    file_count_column_width += (file_count_column_width - 1) // 3  # account for commas
+    file_count_column_width += (
+        file_count_column_width - 1
+    ) // 3  # account for commas in representation
 
     for index, (package, files_count) in enumerate(top_n_packages, start=1):
         print(
@@ -428,6 +430,12 @@ def parse_command_line() -> Namespace:
         "--mirror",
         default=r"http://ftp.uk.debian.org/debian/dists/stable/main/",
         help="The mirror url from which to retreive the data.",
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Ignore cache if exists.",
     )
     parser.add_argument(
         "-o",
@@ -469,6 +477,8 @@ if __name__ == "__main__":
         print(f"Architectures available from mirror {arguments.mirror}:")
         print(", ".join(architecture_options))
     else:
-        top_10_packages = statistics_tool.get_top_packages(arguments.architecture, 10)
+        top_10_packages = statistics_tool.get_top_packages(
+            arguments.architecture, 10, ignore_cache=arguments.force
+        )
 
         display_statistics(top_10_packages)

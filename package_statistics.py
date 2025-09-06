@@ -43,32 +43,32 @@ class PackageStatistics:
     from a remote mirror index across various architectures.
 
     Attributes:
-        _a_element_filter (SoupStrainer): HTML filter for anchor tags.
-        _contents_index_link_pattern (Pattern): Regex pattern to match package content index files.
-        _table_headers_pattern (Pattern): Regex to identify table header in content files.
-        _table_row_pattern (Pattern): Regex used to parse package rows.
-        _progress_bar_format (str): tqdm progress bar formatting string.
-        _progress_spinner_format (str): tqdm spinner formatting string.
-        _workers_count (int): Default number of worker threads/processes.
-        _cache_directory (Path): Directory for storing cached JSON results.
-        _cache_TTL (timedelta): Cache validity duration.
-        _log_format (str): Format string for logging output.
-        _http_request_timeouts (httpx.Timeout): Timeout configuration for HTTP requests.
+        _A_ELEMENT_FILTER (SoupStrainer): HTML filter for anchor tags.
+        _CONTENTS_INDEX_LINK_PATTERN (Pattern): Regex pattern to match package content index files.
+        _TABLE_HEADERS_PATTERN (Pattern): Regex to identify table header in content files.
+        _TABLE_ROW_PATTERN (Pattern): Regex used to parse package rows.
+        _PROGRESS_BAR_FORMAT (str): tqdm progress bar formatting string.
+        _PROGRESS_SPINNER_FORMAT (str): tqdm spinner formatting string.
+        _WORKERS_COUNT (int): Default number of worker threads/processes.
+        _CACHE_DIRECTORY (Path): Directory for storing cached JSON results.
+        _CACHE_TTL (timedelta): Cache validity duration.
+        _LOG_FORMAT (str): Format string for logging output.
+        _HTTP_REQUEST_TIMEOUTS (httpx.Timeout): Timeout configuration for HTTP requests.
     """
 
-    _a_element_filter = SoupStrainer("a")
-    _contents_index_link_pattern = re.compile(r"^Contents-(?P<architecture>[^\.]+).gz$")
-    _table_headers_pattern = re.compile(rb"\s*FILE\s+LOCATION")
-    _table_row_pattern = re.compile(rb".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
-    _progress_bar_format = "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
-    _progress_spinner_format = "{l_bar} ... | Elapsed: {elapsed}"
-    _workers_count = min(32, 2 * cpu_count())
-    _cache_directory = Path.cwd() / f".{Path(__file__).stem}_cache"
-    _cache_TTL = timedelta(hours=12)
-    _log_format = (
+    _A_ELEMENT_FILTER = SoupStrainer("a")
+    _CONTENTS_INDEX_LINK_PATTERN = re.compile(r"^Contents-(?P<architecture>[^\.]+).gz$")
+    _TABLE_HEADERS_PATTERN = re.compile(rb"\s*FILE\s+LOCATION")
+    _TABLE_ROW_PATTERN = re.compile(rb".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
+    _PROGRESS_BAR_FORMAT = "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
+    _PROGRESS_SPINNER_FORMAT = "{l_bar} ... | Elapsed: {elapsed}"
+    _WORKERS_COUNT = min(32, 2 * cpu_count())
+    _CACHE_DIRECTORY = Path.cwd() / f".{Path(__file__).stem}_cache"
+    _CACHE_TTL = timedelta(hours=12)
+    _LOG_FORMAT = (
         "[%(asctime)s] %(levelname)s %(name)s %(filename)s:%(lineno)d - %(message)s"
     )
-    _http_request_timeouts = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=5.0)
+    _HTTP_REQUEST_TIMEOUTS = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=5.0)
 
     def __init__(
         self,
@@ -89,7 +89,7 @@ class PackageStatistics:
         if log_level is not None:
             self._logger.setLevel(log_level)
             handler = logging.StreamHandler()
-            handler.setFormatter(logging.Formatter(self._log_format))
+            handler.setFormatter(logging.Formatter(self._LOG_FORMAT))
             self._logger.addHandler(handler)
 
         else:
@@ -116,7 +116,7 @@ class PackageStatistics:
             (parsed.netloc + parsed.path).replace("/", "_").replace(":", "_")
         )
         cached_result_path = (
-            self._cache_directory / Path(safe_directory_name) / architecture
+            self._CACHE_DIRECTORY / Path(safe_directory_name) / architecture
         ).with_suffix(".json")
 
         if cached_result_path.is_file():
@@ -126,7 +126,7 @@ class PackageStatistics:
                 cached_resutls = json.load(cached_results_file)
                 if (
                     datetime.now() - datetime.fromisoformat(cached_resutls["timestamp"])
-                    < self._cache_TTL
+                    < self._CACHE_TTL
                 ):
                     return cached_resutls["results"]
 
@@ -152,7 +152,7 @@ class PackageStatistics:
             (parsed.netloc + parsed.path).replace("/", "_").replace(":", "_")
         )
         cached_results_path = (
-            self._cache_directory / Path(safe_directory_name) / architecture
+            self._CACHE_DIRECTORY / Path(safe_directory_name) / architecture
         ).with_suffix(".json")
 
         cached_results_path.parent.mkdir(exist_ok=True, parents=True)
@@ -195,13 +195,13 @@ class PackageStatistics:
 
         self.download_mirror_file(
             archived_contents_index_name,
-            threads_count=self._workers_count,
+            threads_count=self._WORKERS_COUNT,
         )
 
         self._decompress_gzip_archive(archived_contents_index_name, contents_index_name)
 
         package_files_histogram = self.parse_contents_index(
-            contents_index_name, processes_count=self._workers_count
+            contents_index_name, processes_count=self._WORKERS_COUNT
         )
 
         heap = list(
@@ -253,20 +253,20 @@ class PackageStatistics:
         """
 
         response = httpx.get(
-            self.mirror_link, timeout=self._http_request_timeouts, follow_redirects=True
+            self.mirror_link, timeout=self._HTTP_REQUEST_TIMEOUTS, follow_redirects=True
         )
 
         response.raise_for_status()
 
         html_parser = BeautifulSoup(
-            response.text, "html.parser", parse_only=self._a_element_filter
+            response.text, "html.parser", parse_only=self._A_ELEMENT_FILTER
         )
         contents_index_links = html_parser.find_all(
-            "a", string=self._contents_index_link_pattern
+            "a", string=self._CONTENTS_INDEX_LINK_PATTERN
         )
 
         architectures: tuple[str, ...] = tuple(  # type: ignore
-            self._contents_index_link_pattern.match(link.string)["architecture"]  # type: ignore
+            self._CONTENTS_INDEX_LINK_PATTERN.match(link.string)["architecture"]  # type: ignore
             for link in contents_index_links
         )
 
@@ -325,7 +325,7 @@ class PackageStatistics:
         progress_bar = tqdm(
             desc=f"Downloading {file_name}",
             total=file_size,
-            bar_format=self._progress_bar_format,
+            bar_format=self._PROGRESS_BAR_FORMAT,
             leave=False,
             disable=self._disable_progress_bar,
         )
@@ -353,7 +353,7 @@ class PackageStatistics:
     ):
         progress_bar = tqdm(
             desc=f"Downloading {file_name}",
-            bar_format=self._progress_spinner_format,
+            bar_format=self._PROGRESS_SPINNER_FORMAT,
             leave=False,
             disable=self._disable_progress_bar,
         )
@@ -377,7 +377,7 @@ class PackageStatistics:
         full_url = f"{self.mirror_link}/{file_name}"
 
         with httpx.Client(
-            timeout=self._http_request_timeouts, follow_redirects=True
+            timeout=self._HTTP_REQUEST_TIMEOUTS, follow_redirects=True
         ) as client:
             head_response = client.head(full_url)
             head_response.raise_for_status()
@@ -405,7 +405,7 @@ class PackageStatistics:
             target_file_path.open("wb") as uncompressed_file,
             tqdm(
                 desc=f"Decompressing {archive_path}",
-                bar_format=self._progress_spinner_format,
+                bar_format=self._PROGRESS_SPINNER_FORMAT,
                 leave=False,
                 disable=self._disable_progress_bar,
             ) as progress_spinner,
@@ -440,7 +440,7 @@ class PackageStatistics:
                     self._progress_bar_queue.put(parsed_bytes)
                     parsed_bytes = 0
 
-                if self._table_headers_pattern.match(line):
+                if self._TABLE_HEADERS_PATTERN.match(line):
                     found_table_headers = True
                     self._logger.debug(
                         "Found the table headers. Counter contents prior to reset: %s",
@@ -449,7 +449,7 @@ class PackageStatistics:
                     files_count_per_package.clear()
                     break
                 else:
-                    if (matched := self._table_row_pattern.match(line)) is not None:
+                    if (matched := self._TABLE_ROW_PATTERN.match(line)) is not None:
                         packages = matched["packages"].split(b",")
                         files_count_per_package.update(packages)
 
@@ -461,7 +461,7 @@ class PackageStatistics:
                     self._progress_bar_queue.put(parsed_bytes)
                     parsed_bytes = 0
 
-                if (matched := self._table_row_pattern.match(line)) is not None:
+                if (matched := self._TABLE_ROW_PATTERN.match(line)) is not None:
                     packages = matched["packages"].split(b",")
                     files_count_per_package.update(packages)
 
@@ -491,7 +491,7 @@ class PackageStatistics:
             tqdm(
                 desc=f"Parsing {contents_index_path}",
                 total=file_size,
-                bar_format=self._progress_bar_format,
+                bar_format=self._PROGRESS_BAR_FORMAT,
                 leave=False,
                 disable=self._disable_progress_bar,
             ) as progress_bar,

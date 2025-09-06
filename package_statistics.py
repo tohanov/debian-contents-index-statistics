@@ -248,6 +248,7 @@ class PackageStatistics:
 
     def _download_part(
         self,
+        client: httpx.Client,
         url: str,
         start: int,
         end: Optional[int],
@@ -256,12 +257,7 @@ class PackageStatistics:
     ) -> None:
         headers = {"Range": f"bytes={start}-{end or ''}"}
 
-        with (
-            httpx.Client(
-                timeout=self._http_request_timeouts, follow_redirects=True
-            ) as client,
-            client.stream("GET", url, headers=headers) as response,
-        ):
+        with client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
 
             with file_name.open("r+b") as downloaded_file:
@@ -270,17 +266,18 @@ class PackageStatistics:
                     downloaded_file.write(chunk)
                     progress_bar.update(len(chunk))
 
-                assert (
-                    end == downloaded_file.tell() - 1
-                ), "Wrong cursor placement after writing the part"
+                if end is not None:
+                    assert (
+                        end == downloaded_file.tell() - 1
+                    ), "Wrong cursor placement after writing the part"
 
     def _multithreaded_download(
         self,
+        client: httpx.Client,
         full_url: str,
         file_name: Path,
         file_size: int,
         threads_count: int,
-        progress_bar: Any,
     ) -> None:
         part_size = math.ceil(file_size / threads_count)
         parts_metadata = tuple(
@@ -297,14 +294,43 @@ class PackageStatistics:
         with file_name.open("wb") as downloaded_file:
             downloaded_file.truncate(file_size)
 
+        progress_bar = tqdm(
+            desc=f"Downloading {file_name}",
+            total=file_size,
+            bar_format=self._progress_bar_format,
+            leave=False,
+            disable=self._disable_progress_bar,
+        )
+
         # concurrently download different parts of the file, and concurrently write them to disk
         with ThreadPoolExecutor(max_workers=threads_count) as executor:
             wait(
                 executor.submit(
-                    self._download_part, full_url, start, end, file_name, progress_bar
+                    self._download_part,
+                    client,
+                    full_url,
+                    start,
+                    end,
+                    file_name,
+                    progress_bar,
                 )
                 for start, end in parts_metadata
             )
+
+    def _single_threaded_download(
+        self,
+        client: httpx.Client,
+        full_url: str,
+        file_name: Path,
+    ):
+        progress_bar = tqdm(
+            desc=f"Downloading {file_name}",
+            bar_format=self._progress_spinner_format,
+            leave=False,
+            disable=self._disable_progress_bar,
+        )
+
+        self._download_part(client, full_url, 0, None, file_name, progress_bar)
 
     def download_mirror_file(self, file_name: Path, threads_count: int = 4) -> None:
         """
@@ -330,31 +356,18 @@ class PackageStatistics:
 
             file_size = head_response.headers.get("Content-Length")
 
-        if file_size is not None:
-            file_size = int(file_size)
+            if file_size is not None:
+                file_size = int(file_size)
 
-            self._logger.debug("file_size = %s", file_size)
+                self._logger.debug("file_size = %s", file_size)
 
-            progress_bar = tqdm(
-                desc=f"Downloading {file_name}",
-                total=file_size,
-                bar_format=self._progress_bar_format,
-                leave=False,
-                disable=self._disable_progress_bar,
-            )
+                self._multithreaded_download(
+                    client, full_url, file_name, file_size, threads_count
+                )
+            else:
+                self._logger.debug("File size is unknown.")
 
-            self._multithreaded_download(
-                full_url, file_name, file_size, threads_count, progress_bar
-            )
-        else:
-            progress_bar = tqdm(
-                desc=f"Downloading {file_name}",
-                bar_format=self._progress_spinner_format,
-                leave=False,
-                disable=self._disable_progress_bar,
-            )
-
-            self._download_part(full_url, 0, None, file_name, progress_bar)
+                self._single_threaded_download(client, full_url, file_name)
 
     def _decompress_gzip_archive(
         self, archive_path: Path, target_file_path: Path

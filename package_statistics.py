@@ -116,12 +116,16 @@ class PackageStatistics:
             (parsed.netloc + parsed.path).replace("/", "_").replace(":", "_")
         )
         cached_result_path = (
-            self._CACHE_DIRECTORY / Path(safe_directory_name) / architecture
-        ).with_suffix(".json")
+            (self._CACHE_DIRECTORY / Path(safe_directory_name) / architecture)
+            .with_suffix(".json")
+            .with_suffix(".gz")
+        )
 
         if cached_result_path.is_file():
             self._logger.debug("Found cache %s", cached_result_path)
-            with cached_result_path.open() as cached_results_file:
+            with gzip.open(
+                cached_result_path, "rt", encoding="utf-8"
+            ) as cached_results_file:
 
                 cached_resutls = json.load(cached_results_file)
                 if (
@@ -152,8 +156,10 @@ class PackageStatistics:
             (parsed.netloc + parsed.path).replace("/", "_").replace(":", "_")
         )
         cached_results_path = (
-            self._CACHE_DIRECTORY / Path(safe_directory_name) / architecture
-        ).with_suffix(".json")
+            (self._CACHE_DIRECTORY / Path(safe_directory_name) / architecture)
+            .with_suffix(".json")
+            .with_suffix(".gz")
+        )
 
         cached_results_path.parent.mkdir(exist_ok=True, parents=True)
 
@@ -164,7 +170,9 @@ class PackageStatistics:
 
         self._logger.debug("Attempting to cache results to %s", cached_results_path)
 
-        with cached_results_path.open("w") as cached_results_file:
+        with gzip.open(
+            cached_results_path, "wt", encoding="utf-8"
+        ) as cached_results_file:
             json.dump(cached_results, cached_results_file)
 
     def get_new_results(self, architecture: str) -> list[tuple[int, str]]:

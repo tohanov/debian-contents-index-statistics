@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 
 import gzip
+import json
 import logging
 import math
 import re
 from argparse import ArgumentError, ArgumentParser, Namespace
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
+from datetime import datetime, timedelta
 from functools import reduce
 from multiprocessing import Queue, cpu_count
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 import requests
@@ -29,6 +32,8 @@ class PackageStatistics:
     _progress_bar_format = "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
     _progress_spinner_format = "{l_bar} ... | Elapsed: {elapsed}"
     _workers_count = min(32, 2 * (cpu_count() * 2 if cpu_count() is not None else 1))
+    _cache_directory = Path.cwd() / f".{Path(__file__).stem}_cache"
+    _cache_TTL = timedelta(hours=12)
 
     def __init__(
         self, mirror: str, log_level: Optional[str] = None, disable_progress_bar=True
@@ -41,11 +46,64 @@ class PackageStatistics:
             self._logger.disabled = True
 
         self._disable_progress_bar = disable_progress_bar
-        self.mirror_link = mirror
+        self.mirror_link = mirror.rstrip("/")
+
+    def read_cached_results(
+        self, architecture: str
+    ) -> Optional[tuple[tuple[str, int], ...]]:
+        parsed = urlparse(self.mirror_link)
+        safe_directory_name = (
+            (parsed.netloc + parsed.path).replace("/", "_").replace(":", "_")
+        )
+        cached_result_path = (
+            self._cache_directory / Path(safe_directory_name) / architecture
+        ).with_suffix(".json")
+
+        if cached_result_path.is_file():
+            self._logger.debug(f"Found cache {cached_result_path}")
+            with cached_result_path.open() as cached_results_file:
+
+                cached_resutls = json.load(cached_results_file)
+                if (
+                    datetime.fromisoformat(cached_resutls["timestamp"])
+                    + self._cache_TTL
+                    > datetime.now()
+                ):
+                    return cached_resutls["results"]
+
+                self._logger.debug(f"Cache is too old")
+        else:
+            self._logger.debug(f"Cache not found")
+
+        return None
+
+    def cache_results(self, architecture: str, results: tuple[tuple[str, int], ...]):
+        cached_results = {
+            "timestamp": datetime.now().isoformat(),
+            "results": results,
+        }
+
+        parsed = urlparse(self.mirror_link)
+        safe_directory_name = (
+            (parsed.netloc + parsed.path).replace("/", "_").replace(":", "_")
+        )
+        cached_results_path = (
+            self._cache_directory / Path(safe_directory_name) / architecture
+        ).with_suffix(".json")
+
+        cached_results_path.parent.mkdir(exist_ok=True, parents=True)
+
+        self._logger.debug(f"Attempting to cache results to {cached_results_path}")
+
+        with cached_results_path.open("w") as cached_results_file:
+            json.dump(cached_results, cached_results_file)
 
     def get_top_packages(
         self, architecture: str, N: int = 10
-    ) -> list[tuple[bytes, int]]:
+    ) -> tuple[tuple[str, int], ...]:
+        if (cached_results := self.read_cached_results(architecture)) is not None:
+            return cached_results
+
         available_architectures = self.get_architecture_options()
 
         if architecture not in available_architectures:
@@ -68,7 +126,16 @@ class PackageStatistics:
             contents_index_name, processes_count=self._workers_count
         )
 
-        return package_files_histogram.most_common(N)
+        results = package_files_histogram.most_common(N)
+
+        results = tuple(
+            (package_name.decode(), files_counter)
+            for package_name, files_counter in results
+        )
+
+        self.cache_results(architecture, results)
+
+        return results
 
     def get_architecture_options(self) -> tuple[str]:
         response = requests.get(self.mirror_link)
@@ -254,7 +321,7 @@ class PackageStatistics:
 
     def _parse_contents_index(
         self, contents_index_path: Path, processes_count=4
-    ) -> Counter:
+    ) -> Counter[bytes]:
         file_size = contents_index_path.stat().st_size
         progress_bar_queue = Queue()
 
@@ -309,7 +376,7 @@ class PackageStatistics:
             return files_count_per_package
 
 
-def display_statistics(top_n_packages: list[tuple[bytes, int]]):
+def display_statistics(top_n_packages: tuple[tuple[str, int], ...]):
     index_column_width = math.ceil(math.log10(len(top_n_packages)))
 
     packages_column_width, file_count_column_width = reduce(
@@ -329,7 +396,7 @@ def display_statistics(top_n_packages: list[tuple[bytes, int]]):
     for index, (package, files_count) in enumerate(top_n_packages, start=1):
         print(
             f"{index:>{index_column_width}}."
-            f" {package.decode():<{packages_column_width}}"
+            f" {package:<{packages_column_width}}"
             f"{files_count:>{file_count_column_width},} files"
         )
 

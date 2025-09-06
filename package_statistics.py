@@ -21,7 +21,13 @@ import json
 import logging
 import math
 import re
-from argparse import ArgumentError, ArgumentParser, ArgumentTypeError, Namespace
+from argparse import (
+    ArgumentDefaultsHelpFormatter,
+    ArgumentError,
+    ArgumentParser,
+    ArgumentTypeError,
+    Namespace,
+)
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
@@ -610,6 +616,7 @@ def parse_command_line() -> Namespace:
     parser = ArgumentParser(
         description="A tool to get statistics of the top 10 packages that have the most files "
         "associated with them.",
+        formatter_class=ArgumentDefaultsHelpFormatter,
     )
 
     parser.add_argument(

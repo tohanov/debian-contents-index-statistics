@@ -21,7 +21,7 @@ import json
 import logging
 import math
 import re
-from argparse import ArgumentError, ArgumentParser, Namespace
+from argparse import ArgumentError, ArgumentParser, ArgumentTypeError, Namespace
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
@@ -572,6 +572,25 @@ def display_statistics(top_n_packages: list[tuple[str, int]]):
         )
 
 
+def positive_int(value: str) -> int:
+    """
+    Argparse type function that checks and converts command-line input to a positive integer.
+
+    Args:
+        value (str): The argument value as a string.
+
+    Returns:
+        int: The input value converted to a positive integer.
+
+    Raises:
+        argparse.ArgumentTypeError: If the input cannot be converted to int or is not positive.
+    """
+    ivalue = int(value)
+    if ivalue <= 0:
+        raise ArgumentTypeError(f"{value} is not a positive integer")
+    return ivalue
+
+
 def parse_command_line() -> Namespace:
     """
     Parse and validate command-line arguments.
@@ -609,6 +628,12 @@ def parse_command_line() -> Namespace:
         help="List the available architecture options and quit.",
     )
     parser.add_argument(
+        "-n",
+        type=positive_int,
+        default=10,
+        help="Number of packages to list in the results.",
+    )
+    parser.add_argument(
         "-l",
         "--log-level",
         type=str.upper,
@@ -644,11 +669,11 @@ def main() -> None:
         print(f"Architectures available from mirror {arguments.mirror}:")
         print(", ".join(architecture_options))
     else:
-        top_10_packages = statistics_tool.get_top_packages(
-            arguments.architecture, 10, ignore_cache=arguments.force
+        top_packages = statistics_tool.get_top_packages(
+            arguments.architecture, arguments.n, ignore_cache=arguments.force
         )
 
-        display_statistics(top_10_packages)
+        display_statistics(top_packages)
 
 
 if __name__ == "__main__":

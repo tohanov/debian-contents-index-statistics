@@ -16,6 +16,7 @@ then querying top packages or architecture options.
 """
 
 import gzip
+import heapq
 import json
 import logging
 import math
@@ -97,15 +98,17 @@ class PackageStatistics:
         self._disable_progress_bar = disable_progress_bar
         self.mirror_link = mirror.rstrip("/")
 
-    def read_cached_results(self, architecture: str):
+    def read_cached_results(self, architecture: str) -> Optional[list[tuple[int, str]]]:
         """
-        Retrieve cached results for a specific architecture if cache is valid.
+        Retrieve cached results for the specified architecture if cache
+        exists and is not past its TTL.
 
         Args:
-            architecture: The architecture identifier, e.g., 'amd64'.
+            architecture (str): Architecture identifier, e.g., 'amd64'.
 
         Returns:
-            Cached results tuple if available and fresh; otherwise None.
+            Optional[list[tuple[int, str]]]: Cached results as list of tuples of
+            (negative file count, package name) if cache is present and fresh; otherwise None.
         """
 
         parsed = urlparse(self.mirror_link)
@@ -133,19 +136,16 @@ class PackageStatistics:
 
         return None
 
-    def cache_results(self, architecture: str, results: tuple[tuple[str, int], ...]):
+    def cache_results(self, architecture: str, results: list[tuple[int, str]]):
         """
         Write computed package statistics to cache for reuse.
 
         Args:
-            architecture: The architecture identifier.
-            results: Tuple of package names and file counts to cache.
-        """
+            architecture (str): Architecture identifier used as the cache key.
+            results (list[tuple[int, str]]): List of tuples representing package data
+            (negative file count, package name) to be cached.
 
-        cached_results: dict[str, Union[str, tuple[tuple[str, int], ...]]] = {
-            "timestamp": datetime.now().isoformat(),
-            "results": results,
-        }
+        """
 
         parsed = urlparse(self.mirror_link)
         safe_directory_name = (
@@ -157,31 +157,30 @@ class PackageStatistics:
 
         cached_results_path.parent.mkdir(exist_ok=True, parents=True)
 
+        cached_results: dict[str, Union[str, list[tuple[int, str]]]] = {
+            "timestamp": datetime.now().isoformat(),
+            "results": results,
+        }
+
         self._logger.debug("Attempting to cache results to %s", cached_results_path)
 
         with cached_results_path.open("w") as cached_results_file:
             json.dump(cached_results, cached_results_file)
 
-    def get_top_packages(
-        self, architecture: str, packages_count: int = 10, ignore_cache: bool = False
-    ) -> tuple[tuple[str, int], ...]:
+    def get_new_results(self, architecture: str) -> list[tuple[int, str]]:
         """
-        Compute and return the top packages by file count for the specified architecture.
+        Download, decompress, parse, and cache package file counts for the specified architecture.
 
         Args:
-            architecture: Target architecture name.
-            packages_count: Number of top packages to return.
-            ignore_cache: If True, ignores cached data if exists.
+            architecture (str): The architecture for which to fetch new package file data.
 
         Returns:
-            A tuple of (package_name, file_count) pairs for the top packages.
-        """
+            list[tuple[int, str]]: Heapified list of tuples containing negative file counts
+            and package names.
 
-        if (
-            not ignore_cache
-            and (cached_results := self.read_cached_results(architecture)) is not None
-        ):
-            return cached_results
+        Raises:
+            ValueError: If the architecture is not in the list of available architectures.
+        """
 
         available_architectures = self.get_architecture_options()
 
@@ -205,16 +204,45 @@ class PackageStatistics:
             contents_index_name, processes_count=self._workers_count
         )
 
-        results = package_files_histogram.most_common(packages_count)
-
-        results = tuple(
-            (package_name.decode(), files_counter)
-            for package_name, files_counter in results
+        heap = list(
+            (-files_counter, package_name.decode())
+            for package_name, files_counter in package_files_histogram.items()
         )
+        heapq.heapify(heap)
 
-        self.cache_results(architecture, results)
+        self.cache_results(architecture, heap)
 
-        return results
+        return heap
+
+    def get_top_packages(
+        self, architecture: str, packages_count: int = 10, ignore_cache: bool = False
+    ) -> list[tuple[str, int]]:
+        """
+        Compute and return the top packages by file count for the specified architecture.
+
+        Args:
+            architecture (str): Architecture to query.
+            packages_count (int): Number of top packages to return.
+            ignore_cache (bool): If True, ignores cached data.
+
+        Returns:
+            list[tuple[str, int]]: List of (package_name, file_count) tuples for the top packages.
+        """
+
+        if (
+            not ignore_cache
+            and (cached_results := self.read_cached_results(architecture)) is not None
+        ):
+            results = cached_results
+        else:
+            results = self.get_new_results(architecture)
+
+        top_n_packages: list[tuple[str, int]] = list()
+        for _ in range(packages_count):
+            minus_files_counter, package_name = heapq.heappop(results)
+            top_n_packages.append((package_name, -minus_files_counter))
+
+        return top_n_packages
 
     def get_architecture_options(self) -> tuple[str, ...]:
         """
@@ -510,7 +538,7 @@ class PackageStatistics:
             return files_count_per_package
 
 
-def display_statistics(top_n_packages: tuple[tuple[str, int], ...]):
+def display_statistics(top_n_packages: list[tuple[str, int]]):
     """
     Format and print the top package statistics.
 
@@ -599,7 +627,7 @@ def parse_command_line() -> Namespace:
     return arguments
 
 
-def main():
+def main() -> None:
     """
     Main program entry point — parse CLI arguments, fetch and print package stats.
     """

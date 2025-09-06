@@ -96,12 +96,12 @@ def test_display_statistics(capsys: CaptureFixture[Any]):
     """
 
     # test index column width
-    display_statistics((("a", 2), *(("bb", 1) for _ in range(100))))
+    display_statistics([("a", 2), *(("bb", 1) for _ in range(100))])
     output = capsys.readouterr().out
     assert "  1. a     2 files" == output.partition("\n")[0]
 
     # test packages column width
-    display_statistics((("a", 2), ("bb", 1)))
+    display_statistics([("a", 2), ("bb", 1)])
     output = capsys.readouterr().out
     assert (
         dedent(
@@ -114,7 +114,7 @@ def test_display_statistics(capsys: CaptureFixture[Any]):
     )
 
     # test file count column width
-    display_statistics((("a", 1234), ("b", 1)))
+    display_statistics([("a", 1234), ("b", 1)])
     output = capsys.readouterr().out
     assert (
         dedent(

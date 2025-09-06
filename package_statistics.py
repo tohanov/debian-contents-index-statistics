@@ -546,7 +546,7 @@ def display_statistics(top_n_packages: list[tuple[str, int]]):
         top_n_packages (tuple[tuple[str, int], ...]): Top packages and their file counts.
     """
 
-    index_column_width = math.ceil(math.log10(len(top_n_packages)))
+    index_column_width = math.ceil(math.log10(len(top_n_packages) + 1))
 
     packages_column_width, file_count_column_width = reduce(
         lambda acc, pair: (

@@ -1,4 +1,19 @@
 #!/usr/bin/env python3
+"""
+PackageStatistics Module
+
+Provides tools to download, cache, parse, and analyze package file data
+from a remote mirror index across different architectures.
+
+Includes functionality to:
+- Retrieve and cache package file count statistics
+- Obtain available architecture options from the mirror
+- Download and decompress package index data concurrently with progress reporting
+- Parse large contents index files efficiently with multiprocessing
+
+Typical usage involves initializing `PackageStatistics` with a mirror URL,
+then querying top packages or architecture options.
+"""
 
 import gzip
 import json
@@ -12,35 +27,63 @@ from datetime import datetime, timedelta
 from functools import reduce
 from multiprocessing import Queue, cpu_count
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 from urllib.parse import urlparse
 
 import httpx
-import requests
 from bs4 import BeautifulSoup
 from bs4.filter import SoupStrainer
 from tqdm import tqdm
 
 
 class PackageStatistics:
+    """
+    Tool for downloading, parsing, caching, and analyzing package file data
+    from a remote mirror index across various architectures.
+
+    Attributes:
+        _a_element_filter (SoupStrainer): HTML filter for anchor tags.
+        _contents_index_link_pattern (Pattern): Regex pattern to match package content index files.
+        _table_headers_pattern (Pattern): Regex to identify table header in content files.
+        _table_row_pattern (Pattern): Regex used to parse package rows.
+        _progress_bar_format (str): tqdm progress bar formatting string.
+        _progress_spinner_format (str): tqdm spinner formatting string.
+        _workers_count (int): Default number of worker threads/processes.
+        _cache_directory (Path): Directory for storing cached JSON results.
+        _cache_TTL (timedelta): Cache validity duration.
+        _log_format (str): Format string for logging output.
+        _http_request_timeouts (httpx.Timeout): Timeout configuration for HTTP requests.
+    """
+
     _a_element_filter = SoupStrainer("a")
-    _contents_index_link_pattern: re.Pattern = re.compile(
-        r"^Contents-(?P<architecture>[^\.]+).gz$"
-    )
+    _contents_index_link_pattern = re.compile(r"^Contents-(?P<architecture>[^\.]+).gz$")
     _table_headers_pattern = re.compile(rb"\s*FILE\s+LOCATION")
     _table_row_pattern = re.compile(rb".+\s+(?P<packages>[^,\s]+(?:,[^,\s]+)*)")
     _progress_bar_format = "{l_bar}{bar} | Elapsed: {elapsed} | Remaining: {remaining}"
     _progress_spinner_format = "{l_bar} ... | Elapsed: {elapsed}"
-    _workers_count = min(32, 2 * (cpu_count() * 2 if cpu_count() is not None else 1))
+    _workers_count = min(32, 2 * cpu_count())
     _cache_directory = Path.cwd() / f".{Path(__file__).stem}_cache"
     _cache_TTL = timedelta(hours=12)
     _log_format = (
         "[%(asctime)s] %(levelname)s %(name)s %(filename)s:%(lineno)d - %(message)s"
     )
+    _http_request_timeouts = httpx.Timeout(connect=3.0, read=10.0, write=10.0, pool=5.0)
 
     def __init__(
-        self, mirror: str, log_level: Optional[str] = None, disable_progress_bar=True
+        self,
+        mirror: str,
+        log_level: Optional[str] = None,
+        disable_progress_bar: bool = True,
     ) -> None:
+        """
+        Initialize PackageStatistics instance.
+
+        Args:
+            mirror (str): Base URL of the package mirror.
+            log_level (Optional[str]): Logging level (e.g. "DEBUG", "INFO").
+            disable_progress_bar (bool): Whether to disable progress bars.
+        """
+
         self._logger = logging.getLogger("package_statistics")
         if log_level is not None:
             self._logger.setLevel(log_level)
@@ -54,9 +97,17 @@ class PackageStatistics:
         self._disable_progress_bar = disable_progress_bar
         self.mirror_link = mirror.rstrip("/")
 
-    def read_cached_results(
-        self, architecture: str
-    ) -> Optional[tuple[tuple[str, int], ...]]:
+    def read_cached_results(self, architecture: str):
+        """
+        Retrieve cached results for a specific architecture if cache is valid.
+
+        Args:
+            architecture: The architecture identifier, e.g., 'amd64'.
+
+        Returns:
+            Cached results tuple if available and fresh; otherwise None.
+        """
+
         parsed = urlparse(self.mirror_link)
         safe_directory_name = (
             (parsed.netloc + parsed.path).replace("/", "_").replace(":", "_")
@@ -66,7 +117,7 @@ class PackageStatistics:
         ).with_suffix(".json")
 
         if cached_result_path.is_file():
-            self._logger.debug(f"Found cache {cached_result_path}")
+            self._logger.debug("Found cache %s", cached_result_path)
             with cached_result_path.open() as cached_results_file:
 
                 cached_resutls = json.load(cached_results_file)
@@ -76,14 +127,22 @@ class PackageStatistics:
                 ):
                     return cached_resutls["results"]
 
-                self._logger.debug(f"Cache is too old")
+                self._logger.debug("Cache is too old")
         else:
-            self._logger.debug(f"Cache not found")
+            self._logger.debug("Cache not found")
 
         return None
 
     def cache_results(self, architecture: str, results: tuple[tuple[str, int], ...]):
-        cached_results = {
+        """
+        Write computed package statistics to cache for reuse.
+
+        Args:
+            architecture: The architecture identifier.
+            results: Tuple of package names and file counts to cache.
+        """
+
+        cached_results: dict[str, Union[str, tuple[tuple[str, int], ...]]] = {
             "timestamp": datetime.now().isoformat(),
             "results": results,
         }
@@ -98,14 +157,26 @@ class PackageStatistics:
 
         cached_results_path.parent.mkdir(exist_ok=True, parents=True)
 
-        self._logger.debug(f"Attempting to cache results to {cached_results_path}")
+        self._logger.debug("Attempting to cache results to %s", cached_results_path)
 
         with cached_results_path.open("w") as cached_results_file:
             json.dump(cached_results, cached_results_file)
 
     def get_top_packages(
-        self, architecture: str, N: int = 10, ignore_cache: bool = False
+        self, architecture: str, packages_count: int = 10, ignore_cache: bool = False
     ) -> tuple[tuple[str, int], ...]:
+        """
+        Compute and return the top packages by file count for the specified architecture.
+
+        Args:
+            architecture: Target architecture name.
+            packages_count: Number of top packages to return.
+            ignore_cache: If True, ignores cached data if exists.
+
+        Returns:
+            A tuple of (package_name, file_count) pairs for the top packages.
+        """
+
         if (
             not ignore_cache
             and (cached_results := self.read_cached_results(architecture)) is not None
@@ -145,8 +216,17 @@ class PackageStatistics:
 
         return results
 
-    def get_architecture_options(self) -> tuple[str]:
-        response = requests.get(self.mirror_link)
+    def get_architecture_options(self) -> tuple[str, ...]:
+        """
+        Query the mirror to obtain the list of available package architectures.
+
+        Returns:
+            Tuple of architecture identifiers available on the mirror.
+        """
+
+        response = httpx.get(
+            self.mirror_link, timeout=self._http_request_timeouts, follow_redirects=True
+        )
 
         response.raise_for_status()
 
@@ -157,12 +237,12 @@ class PackageStatistics:
             "a", string=self._contents_index_link_pattern
         )
 
-        architectures = tuple(
+        architectures: tuple[str, ...] = tuple(  # type: ignore
             self._contents_index_link_pattern.match(link.string)["architecture"]  # type: ignore
             for link in contents_index_links
         )
 
-        self._logger.debug(f"{architectures = }")
+        self._logger.debug("architectures = %s", architectures)
 
         return architectures
 
@@ -172,12 +252,14 @@ class PackageStatistics:
         start: int,
         end: Optional[int],
         file_name: Path,
-        progress_bar: tqdm,
+        progress_bar: Any,
     ) -> None:
         headers = {"Range": f"bytes={start}-{end or ''}"}
 
         with (
-            httpx.Client(timeout=None) as client,
+            httpx.Client(
+                timeout=self._http_request_timeouts, follow_redirects=True
+            ) as client,
             client.stream("GET", url, headers=headers) as response,
         ):
             response.raise_for_status()
@@ -188,7 +270,9 @@ class PackageStatistics:
                     downloaded_file.write(chunk)
                     progress_bar.update(len(chunk))
 
-                self._logger.debug(f"{end, downloaded_file.tell() = }")
+                assert (
+                    end == downloaded_file.tell() - 1
+                ), "Wrong cursor placement after writing the part"
 
     def _multithreaded_download(
         self,
@@ -196,7 +280,7 @@ class PackageStatistics:
         file_name: Path,
         file_size: int,
         threads_count: int,
-        progress_bar: tqdm,
+        progress_bar: Any,
     ) -> None:
         part_size = math.ceil(file_size / threads_count)
         parts_metadata = tuple(
@@ -207,7 +291,7 @@ class PackageStatistics:
             for part_index in range(threads_count)
         )
 
-        self._logger.debug(f"{parts_metadata = }")
+        self._logger.debug("parts_metadata = %s", parts_metadata)
 
         # preallocate file size on disk to avoid issues
         with file_name.open("wb") as downloaded_file:
@@ -223,9 +307,24 @@ class PackageStatistics:
             )
 
     def download_mirror_file(self, file_name: Path, threads_count: int = 4) -> None:
+        """
+        Download a file from the configured mirror URL, using multiple threads if file size is
+         known.
+
+        Args:
+            file_name (Path): The name of the file to download (relative to the mirror URL).
+            threads_count (int, optional): Number of threads to use for concurrent download.
+                Defaults to 4.
+
+        Raises:
+            httpx.HTTPStatusError: If the HTTP request fails (e.g., file not found).
+        """
+
         full_url = f"{self.mirror_link}/{file_name}"
 
-        with httpx.Client(timeout=None) as client:
+        with httpx.Client(
+            timeout=self._http_request_timeouts, follow_redirects=True
+        ) as client:
             head_response = client.head(full_url)
             head_response.raise_for_status()
 
@@ -234,7 +333,7 @@ class PackageStatistics:
         if file_size is not None:
             file_size = int(file_size)
 
-            self._logger.debug(f"{file_size = }")
+            self._logger.debug("file_size = %s", file_size)
 
             progress_bar = tqdm(
                 desc=f"Downloading {file_name}",
@@ -276,14 +375,14 @@ class PackageStatistics:
                 progress_spinner.update()
                 uncompressed_file.write(chunk)
 
-    def _worker_queue_initializer(self, _progress_bar_queue: Queue) -> None:
-        global progress_bar_queue
-        progress_bar_queue = _progress_bar_queue  # TODO check if better to use classmethod or static method
+    @classmethod
+    def _worker_queue_initializer(cls, progress_bar_queue: Any) -> None:
+        cls._progress_bar_queue = progress_bar_queue
 
     def _parse_lines(
         self, start: int, end: int, contents_index_path: Path
-    ) -> tuple[Counter, bool]:
-        files_count_per_package = Counter()
+    ) -> tuple[Counter[bytes], bool]:
+        files_count_per_package = Counter[bytes]()
         report_after_read = (end - start) // 10
         found_table_headers = False
 
@@ -297,14 +396,14 @@ class PackageStatistics:
                 parsed_bytes += len(line)
                 current_offset += len(line)
                 if parsed_bytes >= report_after_read:
-                    progress_bar_queue.put(parsed_bytes)
+                    self._progress_bar_queue.put(parsed_bytes)
                     parsed_bytes = 0
 
                 if self._table_headers_pattern.match(line):
                     found_table_headers = True
                     self._logger.debug(
-                        "Found the table headers."
-                        f" Counter contents prior to reset: {files_count_per_package}"
+                        "Found the table headers. Counter contents prior to reset: %s",
+                        files_count_per_package,
                     )
                     files_count_per_package.clear()
                     break
@@ -318,22 +417,33 @@ class PackageStatistics:
                 parsed_bytes += len(line)
                 current_offset += len(line)
                 if parsed_bytes >= report_after_read:
-                    progress_bar_queue.put(parsed_bytes)
+                    self._progress_bar_queue.put(parsed_bytes)
                     parsed_bytes = 0
 
                 if (matched := self._table_row_pattern.match(line)) is not None:
                     packages = matched["packages"].split(b",")
                     files_count_per_package.update(packages)
 
-            progress_bar_queue.put(parsed_bytes)
+            self._progress_bar_queue.put(parsed_bytes)
 
         return files_count_per_package, found_table_headers
 
     def parse_contents_index(
-        self, contents_index_path: Path, processes_count=4
+        self, contents_index_path: Path, processes_count: int = 4
     ) -> Counter[bytes]:
+        """
+        Parse a contents index file to count number of files associated with each package.
+
+        Args:
+            contents_index_path (Path): Path to the contents index file to parse.
+            processes_count (int): Number of worker processes for parallel parsing.
+
+        Returns:
+            Counter[bytes]: A counter mapping package names (as bytes) to file occurrence counts.
+        """
+
         file_size = contents_index_path.stat().st_size
-        progress_bar_queue = Queue()
+        progress_bar_queue: Any = Queue()  # type: ignore
 
         with (
             contents_index_path.open("rb") as contents_index_file,
@@ -346,12 +456,12 @@ class PackageStatistics:
             ) as progress_bar,
             ProcessPoolExecutor(
                 max_workers=processes_count,
-                initializer=self._worker_queue_initializer,
+                initializer=PackageStatistics._worker_queue_initializer,
                 initargs=(progress_bar_queue,),
             ) as executor,
         ):
             part_size = math.ceil(file_size / processes_count)
-            part_offset_ranges = list()
+            part_offset_ranges = list[tuple[int, int]]()
 
             start = 0
             while start < file_size:
@@ -361,7 +471,7 @@ class PackageStatistics:
                 part_offset_ranges.append((start, end))  # represents range [start, end)
                 start = end
 
-            self._logger.debug(f"{part_offset_ranges = }")
+            self._logger.debug("part_offset_ranges = %s", part_offset_ranges)
 
             contents_index_file.seek(0)
 
@@ -377,7 +487,7 @@ class PackageStatistics:
                 progress_bar.update(parsed_bytes)
             del progress_bar_queue
 
-            files_count_per_package = Counter()
+            files_count_per_package = Counter[bytes]()
             for future in futures:
                 part_files_counter, found_table_headers = future.result()
                 if found_table_headers:
@@ -388,6 +498,13 @@ class PackageStatistics:
 
 
 def display_statistics(top_n_packages: tuple[tuple[str, int], ...]):
+    """
+    Format and print the top package statistics.
+
+    Args:
+        top_n_packages (tuple[tuple[str, int], ...]): Top packages and their file counts.
+    """
+
     index_column_width = math.ceil(math.log10(len(top_n_packages)))
 
     packages_column_width, file_count_column_width = reduce(
@@ -415,6 +532,13 @@ def display_statistics(top_n_packages: tuple[tuple[str, int], ...]):
 
 
 def parse_command_line() -> Namespace:
+    """
+    Parse and validate command-line arguments.
+
+    Returns:
+        Namespace: Parsed command-line arguments.
+    """
+
     parser = ArgumentParser(
         description="A tool to get statistics of the top 10 packages that have the most files "
         "associated with them.",
@@ -447,15 +571,13 @@ def parse_command_line() -> Namespace:
         "-l",
         "--log-level",
         type=str.upper,
-        choices=logging._nameToLevel.keys(),
+        choices=logging.getLevelNamesMapping().keys(),
         help="The logging level.",
     )
 
     arguments = parser.parse_args()
 
-    if (arguments.architecture is None and arguments.options == False) or (
-        arguments.architecture is not None and arguments.options == True
-    ):
+    if arguments.architecture is None and arguments.options is False:
         raise ArgumentError(
             None,
             "Need to provide one of: the architecture argument or use the -o/--options switch.",
@@ -464,7 +586,11 @@ def parse_command_line() -> Namespace:
     return arguments
 
 
-if __name__ == "__main__":
+def main():
+    """
+    Main program entry point — parse CLI arguments, fetch and print package stats.
+    """
+
     arguments = parse_command_line()
 
     statistics_tool = PackageStatistics(
@@ -482,3 +608,7 @@ if __name__ == "__main__":
         )
 
         display_statistics(top_10_packages)
+
+
+if __name__ == "__main__":
+    main()

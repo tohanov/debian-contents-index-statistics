@@ -34,6 +34,9 @@ class PackageStatistics:
     _workers_count = min(32, 2 * (cpu_count() * 2 if cpu_count() is not None else 1))
     _cache_directory = Path.cwd() / f".{Path(__file__).stem}_cache"
     _cache_TTL = timedelta(hours=12)
+    _log_format = (
+        "[%(asctime)s] %(levelname)s %(name)s %(filename)s:%(lineno)d - %(message)s"
+    )
 
     def __init__(
         self, mirror: str, log_level: Optional[str] = None, disable_progress_bar=True
@@ -41,7 +44,15 @@ class PackageStatistics:
         self._logger = logging.getLogger("package_statistics")
         if log_level is not None:
             self._logger.setLevel(log_level)
-            self._logger.addHandler(logging.StreamHandler())
+            handler = logging.StreamHandler()
+            handler.setFormatter(
+                logging.Formatter(
+                    self._log_format,
+                    datefmt="%Y-%m-%d %H:%M:%S",
+                )
+            )
+            self._logger.addHandler(handler)
+
         else:
             self._logger.disabled = True
 
